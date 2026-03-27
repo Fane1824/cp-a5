@@ -7,7 +7,12 @@ Usage: ./parse.py foo.gr foo.sen
 
 For each sentence, prints:
   - The best parse tree (in parenthesized notation), or NONE if no parse exists.
+  - The same tree annotated with [start,end] spans.
   - The weight of the best parse (-log2 probability).
+
+Flags:
+  --all-parses   Print all valid parses (not just the best one).
+  --chart        Print the Earley chart after parsing.
 """
 
 from __future__ import annotations
@@ -55,10 +60,14 @@ def parse_args() -> argparse.Namespace:
         "--chart", action="store_true", default=False,
         help="Print the Earley chart after parsing"
     )
+    parser.add_argument(
+        "--all-parses", action="store_true", default=False,
+        help="Print all valid parses, not just the best one"
+    )
     return parser.parse_args()
 
 
-# ─── Data Structures ─────────────────────────────────────────────────────────
+# --- Data Structures ----------------------------------------------------------
 
 @dataclass(frozen=True)
 class Rule:
@@ -68,7 +77,7 @@ class Rule:
     weight: float = 0.0
 
     def __repr__(self) -> str:
-        return f"{self.lhs} → {' '.join(self.rhs)}"
+        return f"{self.lhs} -> {' '.join(self.rhs)}"
 
 
 @dataclass(frozen=True)
@@ -100,13 +109,13 @@ class Item:
         )
 
     def __repr__(self) -> str:
-        DOT = "·"
+        DOT = "."
         rhs = list(self.rule.rhs)
         rhs.insert(self.dot_position, DOT)
-        return f"({self.start_position}, {self.rule.lhs} → {' '.join(rhs)})"
+        return f"({self.start_position}, {self.rule.lhs} -> {' '.join(rhs)})"
 
 
-# ─── Agenda ───────────────────────────────────────────────────────────────────
+# --- Agenda -------------------------------------------------------------------
 
 class Agenda:
     """An agenda (column) of Earley items with weights and backpointers
@@ -122,22 +131,24 @@ class Agenda:
     >>> a.push(i1, 5.0)
     >>> len(a)
     1
-    >>> a.push(i1, 3.0)   # better weight → update
+    >>> a.push(i1, 3.0)   # better weight -> update
     >>> len(a)
     1
     >>> a.get_weight(i1)
     3.0
-    >>> a.push(i1, 9.0)   # worse weight → ignore
+    >>> a.push(i1, 9.0)   # worse weight -> ignore
     >>> a.get_weight(i1)
     3.0
     """
 
     def __init__(self) -> None:
         self._items: List[Item] = []          # all items in push order
-        self._index: Dict[Item, int] = {}     # item → index in _items (O(1) lookup)
+        self._index: Dict[Item, int] = {}     # item -> index in _items (O(1) lookup)
         self._next: int = 0                   # next item to pop
         self._weights: Dict[Item, float] = {}
         self._backpointers: Dict[Item, Any] = {}
+        # For --all-parses: store ALL backpointers, not just the best
+        self._all_backpointers: Dict[Item, List[Tuple[float, Any]]] = {}
 
     def __len__(self) -> int:
         """Number of items waiting to be popped."""
@@ -147,15 +158,22 @@ class Agenda:
         """Add item, or update weight/backpointer if a strictly better weight is found.
         O(1) amortized thanks to dict-based duplicate detection."""
         if item in self._index:
-            # Item already seen – keep the better (lower) weight.
+            # Item already seen -- keep the better (lower) weight for Viterbi.
             if weight < self._weights[item]:
                 self._weights[item] = weight
                 self._backpointers[item] = backpointer
+            # Always record the alternative backpointer for --all-parses
+            if backpointer is not None:
+                self._all_backpointers[item].append((weight, backpointer))
         else:
             self._items.append(item)
             self._index[item] = len(self._items) - 1
             self._weights[item] = weight
             self._backpointers[item] = backpointer
+            if backpointer is not None:
+                self._all_backpointers[item] = [(weight, backpointer)]
+            else:
+                self._all_backpointers[item] = []
 
     def pop(self) -> Item:
         """Dequeue the next unprocessed item (FIFO order)."""
@@ -176,12 +194,15 @@ class Agenda:
     def get_backpointer(self, item: Item) -> Any:
         return self._backpointers.get(item)
 
+    def get_all_backpointers(self, item: Item) -> List[Tuple[float, Any]]:
+        return self._all_backpointers.get(item, [])
+
     def __repr__(self) -> str:
         n = self._next
         return f"Agenda({self._items[:n]}; {self._items[n:]})"
 
 
-# ─── Grammar ─────────────────────────────────────────────────────────────────
+# --- Grammar ------------------------------------------------------------------
 
 class Grammar:
     """A weighted context-free grammar loaded from .gr files."""
@@ -225,7 +246,7 @@ class Grammar:
         return symbol in self._expansions
 
 
-# ─── Earley Chart Parser ─────────────────────────────────────────────────────
+# --- Earley Chart Parser ------------------------------------------------------
 
 class EarleyChart:
     """Probabilistic Earley chart parser with Viterbi (best-parse) tracking."""
@@ -247,8 +268,8 @@ class EarleyChart:
                 return True
         return False
 
-    def get_best_parse(self) -> Optional[Tuple[float, str]]:
-        """Return (weight, tree_string) for the best (lowest-weight) parse, or None."""
+    def get_best_parse(self) -> Optional[Tuple[float, str, str]]:
+        """Return (weight, tree_string, tree_with_spans) for the best parse, or None."""
         best_item = None
         best_weight = float('inf')
         for item in self.cols[-1].all():
@@ -262,19 +283,29 @@ class EarleyChart:
         if best_item is None:
             return None
         tree = self._build_tree(best_item, len(self.tokens))
-        return (best_weight, tree)
+        tree_spans = self._build_tree_with_spans(best_item, len(self.tokens))
+        return (best_weight, tree, tree_spans)
 
-    # ── Tree reconstruction via backpointers ──────────────────────────────
+    def get_all_parses(self) -> List[Tuple[float, str, str]]:
+        """Return all valid parses as list of (weight, tree, tree_with_spans).
+        Uses the stored alternative backpointers to enumerate all derivations."""
+        results = []
+        for item in self.cols[-1].all():
+            if (item.rule.lhs == self.grammar.start_symbol
+                    and item.next_symbol() is None
+                    and item.start_position == 0):
+                # Enumerate all trees for this completed start-symbol item
+                all_trees = self._enumerate_all_trees_for_item(item, len(self.tokens))
+                for (weight, tree, tree_spans) in all_trees:
+                    results.append((weight, tree, tree_spans))
+        # Sort by weight (best first)
+        results.sort(key=lambda x: x[0])
+        return results
+
+    # -- Tree reconstruction via backpointers ----------------------------------
 
     def _build_tree(self, item: Item, col_idx: int) -> str:
-        """Reconstruct the parse tree from backpointers.
-
-        Backpointers are of the form:
-          SCAN:   (prev_item, prev_col, terminal_word_string)
-          ATTACH: (customer_item, customer_col, (completed_item, completed_col))
-        We walk backwards through the dot positions, collecting children,
-        then reverse them to get left-to-right order.
-        """
+        """Reconstruct the best parse tree from Viterbi backpointers."""
         children: List[str] = []
         cur_item = item
         cur_col = col_idx
@@ -286,10 +317,8 @@ class EarleyChart:
             prev_item, prev_col, child_info = bp
 
             if isinstance(child_info, str):
-                # SCAN step: child_info is the scanned terminal word
                 children.append(child_info)
             else:
-                # ATTACH step: child_info = (completed_item, completed_col)
                 attached_item, attached_col = child_info
                 children.append(self._build_tree(attached_item, attached_col))
 
@@ -299,7 +328,107 @@ class EarleyChart:
         children.reverse()
         return "(" + item.rule.lhs + " " + " ".join(children) + ")"
 
-    # ── Core Earley algorithm ────────────────────────────────────────────
+    def _build_tree_with_spans(self, item: Item, col_idx: int) -> str:
+        """Reconstruct the best parse tree with [start,end] span annotations."""
+        children: List[str] = []
+        cur_item = item
+        cur_col = col_idx
+
+        while cur_item.dot_position > 0:
+            bp = self.cols[cur_col].get_backpointer(cur_item)
+            if bp is None:
+                break
+            prev_item, prev_col, child_info = bp
+
+            if isinstance(child_info, str):
+                children.append(child_info)
+            else:
+                attached_item, attached_col = child_info
+                children.append(self._build_tree_with_spans(attached_item, attached_col))
+
+            cur_item = prev_item
+            cur_col = prev_col
+
+        children.reverse()
+        start = item.start_position
+        end = col_idx
+        return "(" + item.rule.lhs + " [" + str(start) + "," + str(end) + "] " + " ".join(children) + ")"
+
+    def _enumerate_all_trees(self, item: Item, col_idx: int) -> List[Tuple[float, List[str], List[str]]]:
+        """Enumerate all derivations for item ending at col_idx.
+        Returns list of (weight, children_list, children_with_spans_list).
+        Each entry represents one full derivation of all children of this item's rule."""
+        if item.dot_position == 0:
+            # Base case: no children consumed yet
+            return [(0.0, [], [])]
+
+        # Get ALL backpointers for this (item, col_idx) pair
+        all_bp = self.cols[col_idx].get_all_backpointers(item)
+        if not all_bp:
+            bp = self.cols[col_idx].get_backpointer(item)
+            if bp is None:
+                return []
+            all_bp = [(self.cols[col_idx].get_weight(item), bp)]
+
+        results = []
+        for bp_weight, bp in all_bp:
+            prev_item, prev_col, child_info = bp
+
+            if isinstance(child_info, str):
+                # SCAN: the last child is a terminal
+                child_str = child_info
+                child_span_str = child_info
+            else:
+                # ATTACH: the last child is a completed nonterminal subtree
+                attached_item, attached_col = child_info
+                # Get all subtrees for the attached constituent
+                sub_derivations = self._enumerate_all_trees_for_item(attached_item, attached_col)
+                if not sub_derivations:
+                    continue
+                for (sub_w, sub_tree, sub_tree_spans) in sub_derivations:
+                    # Recurse on prefix
+                    prefix_derivations = self._enumerate_all_trees(prev_item, prev_col)
+                    for (pw, prefix_children, prefix_span_children) in prefix_derivations:
+                        results.append((
+                            bp_weight,
+                            prefix_children + [sub_tree],
+                            prefix_span_children + [sub_tree_spans]
+                        ))
+                continue  # already added results for ATTACH case
+
+            # For SCAN case: recurse on prefix
+            prefix_derivations = self._enumerate_all_trees(prev_item, prev_col)
+            for (pw, prefix_children, prefix_span_children) in prefix_derivations:
+                results.append((
+                    bp_weight,
+                    prefix_children + [child_str],
+                    prefix_span_children + [child_span_str]
+                ))
+
+        return results
+
+    def _enumerate_all_trees_for_item(self, item: Item, col_idx: int) -> List[Tuple[float, str, str]]:
+        """Enumerate all complete subtrees rooted at item ending at col_idx.
+        Returns list of (weight, tree_string, tree_with_spans_string)."""
+        derivations = self._enumerate_all_trees(item, col_idx)
+        results = []
+        start = item.start_position
+        end = col_idx
+        lhs = item.rule.lhs
+        for (w, children, span_children) in derivations:
+            tree = "(" + lhs + " " + " ".join(children) + ")"
+            tree_spans = "(" + lhs + " [" + str(start) + "," + str(end) + "] " + " ".join(span_children) + ")"
+            results.append((w, tree, tree_spans))
+        # Deduplicate
+        seen = set()
+        unique = []
+        for r in results:
+            if r[1] not in seen:
+                seen.add(r[1])
+                unique.append(r)
+        return unique
+
+    # -- Core Earley algorithm -------------------------------------------------
 
     def _run_earley(self) -> None:
         """Fill in the Earley chart using Predict/Scan/Attach."""
@@ -318,21 +447,21 @@ class EarleyChart:
                 item = column.pop()
                 next_sym = item.next_symbol()
                 if next_sym is None:
-                    # Completed item → attach to customers
+                    # Completed item -> attach to customers
                     log.debug(f"  {item} => ATTACH")
                     self._attach(item, i)
                 elif self.grammar.is_nonterminal(next_sym):
-                    # Nonterminal after dot → predict
+                    # Nonterminal after dot -> predict
                     log.debug(f"  {item} => PREDICT")
                     self._predict(next_sym, i)
                 else:
-                    # Terminal after dot → scan
+                    # Terminal after dot -> scan
                     log.debug(f"  {item} => SCAN")
                     self._scan(item, i)
 
     def _predict(self, nonterminal: str, position: int) -> None:
-        """Predict: for each rule A → α expanding `nonterminal`,
-        add the item (position, A → ·α) with weight = rule.weight."""
+        """Predict: for each rule A -> alpha expanding `nonterminal`,
+        add the item (position, A -> .alpha) with weight = rule.weight."""
         for rule in self.grammar.expansions(nonterminal):
             new_item = Item(rule, dot_position=0, start_position=position)
             self.cols[position].push(new_item, weight=rule.weight, backpointer=None)
@@ -368,7 +497,7 @@ class EarleyChart:
                 log.debug(f"    Attached: {new_item} in col {position} (w={new_weight:.4f})")
                 self.profile["ATTACH"] += 1
 
-    # ── Chart printing ───────────────────────────────────────────────────
+    # -- Chart printing --------------------------------------------------------
 
     def print_chart(self) -> None:
         """Print the Earley chart (all columns and their items)."""
@@ -384,7 +513,7 @@ class EarleyChart:
                 print(f"  {item}  [w={w:.4f}]")
 
 
-# ─── Main ────────────────────────────────────────────────────────────────────
+# --- Main ---------------------------------------------------------------------
 
 def main():
     args = parse_args()
@@ -400,13 +529,27 @@ def main():
                 chart = EarleyChart(sentence.split(), grammar, progress=args.progress)
                 if args.chart:
                     chart.print_chart()
-                result = chart.get_best_parse()
-                if result is not None:
-                    weight, tree = result
-                    print(tree)
-                    print(f"{weight}")
+
+                if args.all_parses:
+                    # Print all valid parses
+                    all_results = chart.get_all_parses()
+                    if not all_results:
+                        print("NONE")
+                    else:
+                        for weight, tree, tree_spans in all_results:
+                            print(tree)
+                            print(tree_spans)
+                            print(f"{weight}")
                 else:
-                    print("NONE")
+                    # Print only the best parse
+                    result = chart.get_best_parse()
+                    if result is not None:
+                        weight, tree, tree_spans = result
+                        print(tree)
+                        print(tree_spans)
+                        print(f"{weight}")
+                    else:
+                        print("NONE")
                 log.debug(f"Profile: {chart.profile}")
 
 
